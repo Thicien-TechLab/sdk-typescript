@@ -339,6 +339,7 @@ async function decodedStream(
         try {
           remaining = decoder.decode();
         } catch {
+          await reader.cancel().catch(() => {});
           throw new ProoflineError(
             response.status,
             "urn:proofline:sdk:invalid-response",
@@ -371,23 +372,36 @@ async function decodedStream(
         );
       }
 
-      let text: string;
+      // Decode through each SSE line ending before examining later bytes in
+      // this read. That lets a completed response win over unrelated trailing
+      // bytes while still rejecting malformed UTF-8 in the response itself.
+      let start = 0;
+      for (let index = 0; index <= chunk.value.length; index += 1) {
+        const byte = chunk.value[index];
+        if (index < chunk.value.length && byte !== 0x0a && byte !== 0x0d) {
+          continue;
+        }
 
-      try {
-        text = decoder.decode(chunk.value, { stream: true });
-      } catch {
-        throw new ProoflineError(
-          response.status,
-          "urn:proofline:sdk:invalid-response",
-          "the response is not valid UTF-8",
-        );
-      }
+        let text: string;
+        try {
+          text = decoder.decode(chunk.value.subarray(start, index + 1), {
+            stream: true,
+          });
+        } catch {
+          await reader.cancel().catch(() => {});
+          throw new ProoflineError(
+            response.status,
+            "urn:proofline:sdk:invalid-response",
+            "the response is not valid UTF-8",
+          );
+        }
 
-      const result = decode(text, response.headers, false);
-
-      if (result.done) {
-        void reader.cancel().catch(() => {});
-        return result.value;
+        const result = decode(text, response.headers, false);
+        if (result.done) {
+          void reader.cancel().catch(() => {});
+          return result.value;
+        }
+        start = index + 1;
       }
     }
   } finally {
@@ -747,6 +761,7 @@ export class Transport {
 
       if (
         mcpPhase &&
+        mcpPhase !== "notification" &&
         response.ok &&
         mediaType(response.headers) === "text/event-stream"
       ) {

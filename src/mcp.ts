@@ -35,12 +35,13 @@ function refused(): ProoflineError {
  * Creates an incremental SSE decoder for one expected JSON-RPC response.
  *
  * It processes complete lines as chunks arrive and stops as soon as the
- * expected response ID is received. A pending final event is dispatched at EOF.
+ * expected response ID is received. Incomplete events are discarded at EOF.
  */
 function sseDecoder(expectedId: number) {
   let buffer = "";
   let data: string[] = [];
   let matched: unknown;
+  let swallowLf = false;
 
   const processLine = (line: string) => {
     if (line === "") {
@@ -53,7 +54,8 @@ function sseDecoder(expectedId: number) {
           if (
             object(value) &&
             value.jsonrpc === "2.0" &&
-            value.id === expectedId
+            value.id === expectedId &&
+            !("method" in value)
           ) {
             matched = value;
           }
@@ -94,60 +96,40 @@ function sseDecoder(expectedId: number) {
 
     buffer += chunk;
 
+    let start = 0;
+    if (swallowLf) {
+      if (buffer.startsWith("\n")) start = 1;
+      swallowLf = false;
+    }
+
     for (;;) {
-      const cr = buffer.indexOf("\r");
-      const lf = buffer.indexOf("\n");
-
-      let separator = -1;
-
-      if (cr === -1) {
-        separator = lf;
-      } else if (lf === -1) {
-        separator = cr;
-      } else {
-        separator = Math.min(cr, lf);
-      }
-
+      const cr = buffer.indexOf("\r", start);
+      const lf = buffer.indexOf("\n", start);
+      const separator = cr === -1 ? lf : lf === -1 ? cr : Math.min(cr, lf);
       if (separator === -1) break;
 
-      // Wait for the next chunk if CR may be followed by LF.
-      if (
-        buffer[separator] === "\r" &&
-        separator === buffer.length - 1 &&
-        !final
-      ) {
-        break;
-      }
-
-      const line = buffer.slice(0, separator);
-      const isCrLf =
-        buffer[separator] === "\r" && buffer[separator + 1] === "\n";
-
-      buffer = buffer.slice(separator + (isCrLf ? 2 : 1));
-
-      processLine(line);
+      processLine(buffer.slice(start, separator));
 
       if (matched !== undefined) {
         return { done: true, value: matched };
+      }
+
+      if (buffer[separator] === "\r") {
+        start = separator + 1;
+        if (buffer[start] === "\n") start += 1;
+        else if (start === buffer.length && !final) swallowLf = true;
+      } else {
+        start = separator + 1;
       }
     }
 
-    // Any remaining unterminated line/event is incomplete.
+    buffer = buffer.slice(start);
+
+    // EOF does not dispatch an event without a terminating blank line.
+    // Discard any remaining incomplete line and event data.
     if (final) {
-      // EOF terminates a final line even when it has no line ending.
-      if (buffer.length > 0) {
-        processLine(buffer);
-        buffer = "";
-      }
-
-      // The SSE specification dispatches pending data at EOF.
-      if (data.length > 0) {
-        processLine("");
-      }
-
-      if (matched !== undefined) {
-        return { done: true, value: matched };
-      }
+      buffer = "";
+      data = [];
     }
 
     return { done: false };

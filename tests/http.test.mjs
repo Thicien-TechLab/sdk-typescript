@@ -310,7 +310,7 @@ test("generated methods use the authenticated token surface and preserve server 
   assert.equal(fixture.calls.at(-1).body, '{"mode":"FULL"}');
 });
 
-test("knowledge accepts an MCP SSE response terminated by EOF", async (t) => {
+test("knowledge discards an MCP SSE event that is not terminated by a blank line", async (t) => {
   const { baseUrl } = await server(t, (_request, response, seen) => {
     const body = JSON.parse(seen.at(-1).body);
 
@@ -352,13 +352,14 @@ test("knowledge accepts an MCP SSE response terminated by EOF", async (t) => {
 
   const client = new ProoflineClient({ baseUrl, token });
 
-  const result = await client.knowledge.getWikiPage({
-    repository: "owner/name",
-    page_key: "index",
-  });
-
-  assert.equal(result.isError, false);
-  assert.equal(result.content[0].text, "EOF response received");
+  await assert.rejects(
+    client.knowledge.getWikiPage({
+      repository: "owner/name",
+      page_key: "index",
+    }),
+    (error) =>
+      error instanceof ProoflineError && error.type === "urn:proofline:sdk:mcp",
+  );
 });
 
 test("knowledge accepts an MCP SSE response and cancels the completed stream", async (t) => {
@@ -395,6 +396,16 @@ test("knowledge accepts an MCP SSE response and cancels the completed stream", a
     });
 
     response.once("close", resolveStreamClosed);
+
+    // A request can reuse the response ID, but it is not a JSON-RPC reply.
+    response.write(
+      `event: message\r\ndata: ${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {},
+      })}\r\n\r\n`,
+    );
 
     response.write(
       `event: message\r\ndata: ${JSON.stringify({
@@ -465,20 +476,18 @@ test("knowledge handles an MCP SSE response split across chunks", async (t) => {
       id: 2,
       result: {
         isError: false,
-        content: [{ type: "text", text: "Fragmented response received" }],
+        content: [{ type: "text", text: "Fragmented 🌍 response received" }],
       },
     });
 
     // Deliberately divide one SSE event into separate network writes.
+    const payload = Buffer.from(`event: message\r\ndata: ${message}\r\n\r`);
+    const emoji = payload.indexOf(Buffer.from("🌍"));
+    // Split inside the four-byte UTF-8 encoding and end on the dispatch CR.
     const chunks = [
-      "event: message\r\n",
-      `data: ${message.slice(0, 15)}`,
-      message.slice(15, 40),
-      message.slice(40),
-      "\r",
-      "\n",
-      "\r",
-      "\n",
+      payload.subarray(0, emoji + 1),
+      payload.subarray(emoji + 1, emoji + 3),
+      payload.subarray(emoji + 3),
     ];
 
     let index = 0;
@@ -503,7 +512,61 @@ test("knowledge handles an MCP SSE response split across chunks", async (t) => {
   });
 
   assert.equal(result.isError, false);
-  assert.equal(result.content[0].text, "Fragmented response received");
+  assert.equal(result.content[0].text, "Fragmented 🌍 response received");
+});
+
+test("knowledge rejects an MCP SSE response larger than the cumulative limit", async (t) => {
+  const { baseUrl } = await server(t, (_request, response, seen) => {
+    const body = JSON.parse(seen.at(-1).body);
+    if (body.method === "initialize")
+      return json(response, 200, {
+        jsonrpc: "2.0",
+        id: 1,
+        result: { protocolVersion: "2025-11-25" },
+      });
+    if (body.method === "notifications/initialized") {
+      response.writeHead(202);
+      return response.end();
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(`: ${"x".repeat(8 * 1024 * 1024)}\n`);
+  });
+
+  const client = new ProoflineClient({ baseUrl, token });
+  await assert.rejects(
+    client.knowledge.getWikiPage({ repository: "owner/name", page_key: "index" }),
+    (error) =>
+      error instanceof ProoflineError &&
+      error.type === "urn:proofline:sdk:invalid-response" &&
+      error.detail === "the response exceeds 8 MiB",
+  );
+});
+
+test("MCP accepts an empty 202 notification acknowledgment with an SSE content type", async (t) => {
+  const { baseUrl } = await server(t, (_request, response, seen) => {
+    const body = JSON.parse(seen.at(-1).body);
+    if (body.method === "initialize")
+      return json(response, 200, {
+        jsonrpc: "2.0",
+        id: 1,
+        result: { protocolVersion: "2025-11-25" },
+      });
+    if (body.method === "notifications/initialized") {
+      response.writeHead(202, { "Content-Type": "text/event-stream" });
+      return setTimeout(() => response.end(), 10);
+    }
+    return json(response, 200, {
+      jsonrpc: "2.0",
+      id: 2,
+      result: { content: [], isError: false },
+    });
+  });
+
+  const client = new ProoflineClient({ baseUrl, token });
+  assert.deepEqual(
+    await client.knowledge.listWikiPages({ repository: "owner/name" }),
+    { content: [], isError: false },
+  );
 });
 
 test("knowledge times out and closes an MCP SSE stream without the expected response", async (t) => {
